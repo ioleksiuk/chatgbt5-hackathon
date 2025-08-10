@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Pentest Agent</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="container" id="container">
+    <h1>AI Pentest Agent</h1>
+    <p>Enter a URL to run a non-invasive OWASP Top 10 heuristic scan and generate a PDF report.</p>
+
+    <form id="scan-form" class="grid12">
+      <div class="col-span-12">
+        <label for="url">Target URL</label>
+        <input type="url" id="url" name="url" placeholder="https://example.com" required />
+      </div>
+
+      <div class="col-span-12">
+        <label for="openai_api_key">OpenAI API Key (optional)</label>
+        <input type="password" id="openai_api_key" name="openai_api_key" placeholder="sk-..." autocomplete="off" />
+      </div>
+
+      <div class="col-span-12">
+        <fieldset class="fieldset">
+          <legend>Network / Port Scan</legend>
+          <div class="grid12">
+            <div class="col-span-4">
+              <label for="port_scan" class="check-row">
+                <input type="checkbox" id="port_scan" name="port_scan" /> Enable port scan
+              </label>
+              <p class="hint">Non-invasive TCP dial of target host. Uses common ports if none specified.</p>
+            </div>
+            <div class="col-span-8">
+              <label for="ports">Ports</label>
+              <input type="text" id="ports" name="ports" placeholder="e.g., 1-1024,80,443" disabled />
+              <p class="hint">Comma-separated list and/or ranges. Leave blank to scan a curated common set.</p>
+            </div>
+          </div>
+        </fieldset>
+      </div>
+
+      <div class="col-span-12">
+        <button type="submit">Run Scan</button>
+      </div>
+    </form>
+
+    <div id="result" class="hidden"></div>
+
+    <div id="preview" class="hidden">
+      <h3>PDF Preview</h3>
+      <object id="pdf-object" class="pdf-frame" data="" type="application/pdf">
+        <p>Cannot display inline PDF. <a id="pdf-fallback" href="#" target="_blank" rel="noopener">Open in new tab</a></p>
+      </object>
+      <iframe id="pdf-frame" title="Pentest Report" class="pdf-frame hidden" src="" loading="lazy"></iframe>
+    </div>
+  </div>
+
+  <div id="grid-hud">col: -, row: -</div>
+
+  <script>
+    const form = document.getElementById('scan-form');
+    const resultDiv = document.getElementById('result');
+    const previewDiv = document.getElementById('preview');
+    const pdfFrame = document.getElementById('pdf-frame');
+    const pdfObject = document.getElementById('pdf-object');
+    const pdfFallback = document.getElementById('pdf-fallback');
+    const portScan = document.getElementById('port_scan');
+    const portsInput = document.getElementById('ports');
+
+    function togglePorts() {
+      const enabled = !!portScan.checked;
+      portsInput.disabled = !enabled;
+      portsInput.placeholder = enabled ? 'e.g., 1-1024,80,443' : 'Common ports (default)';
+    }
+    portScan.addEventListener('change', togglePorts);
+    togglePorts();
+
+    function escapeHtml(str) { return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+    function renderSummary(md) {
+      const text = (md || '').trim(); if (!text) return '';
+      const lines = text.split(/\r?\n/); const htmlParts = []; let listOpen = false; let ordered = false;
+      const openList = (ord) => { if (!listOpen) { htmlParts.push(ord ? '<ol class="bullets">' : '<ul class="bullets">'); listOpen = true; ordered = !!ord; } };
+      const closeList = () => { if (listOpen) { htmlParts.push(ordered ? '</ol>' : '</ul>'); listOpen = false; ordered = false; } };
+      for (const raw of lines) { const line = raw.trim(); if (!line) { closeList(); continue; }
+        const h3 = line.match(/^###\s+(.*)$/); const bullet = line.match(/^-\s+(.*)$/); const orderedBullet = line.match(/^(\d+)[\.)]\s+(.*)$/);
+        if (h3) { closeList(); htmlParts.push(`<h3 class="summary-h">${escapeHtml(h3[1])}</h3>`); }
+        else if (bullet) { openList(false); htmlParts.push(`<li>${escapeHtml(bullet[1])}</li>`); }
+        else if (orderedBullet) { openList(true); htmlParts.push(`<li>${escapeHtml(orderedBullet[2])}</li>`); }
+        else { closeList(); htmlParts.push(`<p class="summary-p">${escapeHtml(line)}</p>`); }
+      }
+      closeList(); return htmlParts.join('\n');
+    }
+
+    function renderActions(items) { if (!Array.isArray(items) || items.length === 0) return ''; const lis = items.map(i => `<li>${escapeHtml(i)}</li>`).join(''); return `<h3 class="summary-h">Prioritized Remediation Actions</h3><ul class="bullets">${lis}</ul>`; }
+
+    function countSeverities(issues) { const counts = { CRITICAL:0, HIGH:0, MEDIUM:0, LOW:0, INFO:0 }; (issues || []).forEach(i => { const k = (i.severity || '').toUpperCase(); if (counts.hasOwnProperty(k)) counts[k]++; }); return counts; }
+
+    function renderSeverityChart(counts) {
+      const labels = ['CRITICAL','HIGH','MEDIUM','LOW','INFO'];
+      const colors = { CRITICAL:'#991b1b', HIGH:'#dc2626', MEDIUM:'#f59e0b', LOW:'#16a34a', INFO:'#2563eb' };
+      const values = labels.map(l => counts[l] || 0);
+      const max = Math.max(1, ...values);
+      const width = 560, height = 200, pad = 32; const barW = (width - pad*2) / labels.length - 12; let x = pad; let bars = '';
+      labels.forEach((lab, idx) => { const val = values[idx]; const h = Math.round((val / max) * (height - pad*2)); const y = height - pad - h; bars += `<rect x="${x}" y="${y}" width="${barW}" height="${h}" fill="${colors[lab]}" stroke="#000"/>`; bars += `<text x="${x + barW/2}" y="${height - pad + 16}" text-anchor="middle" font-size="12" fill="#000">${lab}</text>`; bars += `<text x="${x + barW/2}" y="${y - 6}" text-anchor="middle" font-size="12" fill="#000">${val}</text>`; x += barW + 12; });
+      return `<h3 class="summary-h">Findings by Severity</h3>
+      <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="Severity counts">
+        <rect x="1" y="1" width="${width-2}" height="${height-2}" fill="#fff" stroke="#000" />
+        ${bars}
+      </svg>`;
+    }
+
+    function extractOpenPorts(issues){
+      const ports = new Set();
+      const re = /(port\s*)(\d{1,5})/i;
+      (issues||[]).forEach(i=>{
+        if (!i || !i.category) return;
+        if ((i.category||'').toLowerCase() !== 'network exposure') return;
+        const sources = [i.title||'', i.evidence||'', i.url||''];
+        for (const s of sources){
+          const m = String(s).match(re);
+          if (m){ const n = parseInt(m[2],10); if (n>=1 && n<=65535) ports.add(n); }
+        }
+      });
+      return Array.from(ports).sort((a,b)=>a-b);
+    }
+
+    function renderPortsChart(ports){
+      if (!ports.length) return '';
+      const perRow = 10;
+      const rows = Math.ceil(ports.length / perRow);
+      const width = 560; const pad = 16; const cellW = Math.floor((width - pad*2 - (perRow-1)*8)/perRow);
+      const cellH = 36; const height = pad*2 + rows*(cellH+8) + 8;
+      let g = '';
+      ports.forEach((p, idx)=>{
+        const r = Math.floor(idx / perRow); const c = idx % perRow;
+        const x = pad + c*(cellW+8); const y = pad + r*(cellH+8);
+        g += `<rect x="${x}" y="${y}" width="${cellW}" height="${cellH}" fill="#fff" stroke="#000"/>`;
+        g += `<text x="${x + cellW/2}" y="${y + cellH/2 + 4}" text-anchor="middle" font-size="14" fill="#000">${p}</text>`;
+      });
+      return `<h3 class="summary-h">Open TCP Ports</h3>
+      <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="Open TCP ports">
+        <rect x="1" y="1" width="${width-2}" height="${height-2}" fill="#fff" stroke="#000"/>
+        ${g}
+      </svg>`;
+    }
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault(); resultDiv.classList.remove('hidden'); previewDiv.classList.add('hidden'); resultDiv.innerHTML = 'Running scan... This may take a minute.';
+
+      const payload = Object.fromEntries(new FormData(form));
+      payload.port_scan = !!document.getElementById('port_scan').checked;
+      if (portsInput.disabled || !portsInput.value.trim()) { delete payload.ports; }
+
+      try {
+        const res = await fetch('/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        if (!res.ok) throw new Error('Scan failed');
+        const data = await res.json();
+        const summaryHtml = renderSummary(data.gpt_summary); const actionsHtml = renderActions(data.remediation_items);
+        const counts = countSeverities(data.issues || []); const chartHtml = renderSeverityChart(counts);
+        const openPorts = extractOpenPorts(data.issues || []); const portsChart = renderPortsChart(openPorts);
+        resultDiv.innerHTML = `<h2>Report Ready</h2>${chartHtml}${portsChart}<p><a href="${data.report_url}" target="_blank">Download PDF report</a></p><h3>AI Summary</h3><div class="summary">${summaryHtml}</div>${actionsHtml}`;
+        const reportUrl = `${data.report_url}?t=${Date.now()}#view=FitH`; pdfObject.data = reportUrl; pdfFallback.href = data.report_url; pdfFrame.src = reportUrl; previewDiv.classList.remove('hidden');
+      } catch (err) { resultDiv.innerHTML = 'Error: ' + (err.message || 'Unknown error'); }
+    });
+
+    const hud = document.getElementById('grid-hud'); const container = document.getElementById('container');
+    document.addEventListener('mousemove', (e) => { const rect = container.getBoundingClientRect(); const x = e.clientX - rect.left; const y = e.clientY - rect.top; if (x < 0 || y < 0 || x > rect.width || y > rect.height) { hud.textContent = 'col: -, row: -'; return; } const colWidth = rect.width / 12; const col = Math.min(12, Math.max(1, Math.floor(x / colWidth) + 1)); const row = Math.max(1, Math.floor(y / 24) + 1); hud.textContent = `col: ${col}, row: ${row}`; });
+  </script>
+</body>
+</html>
